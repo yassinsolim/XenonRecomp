@@ -1531,6 +1531,13 @@ bool Recompiler::Recompile(
         println("{}, {}.u64);", int32_t(insn.operands[1]), f(insn.operands[0]));
         break;
 
+    case PPC_INST_STFDUX:
+        printSetFlushMode(false);
+        println("\t{} = {}.u32 + {}.u32;", ea(), r(insn.operands[1]), r(insn.operands[2]));
+        println("\tPPC_STORE_U64({}, {}.u64);", ea(), f(insn.operands[0]));
+        println("\t{}.u32 = {};", r(insn.operands[1]), ea());
+        break;
+
     case PPC_INST_STFDX:
         printSetFlushMode(false);
         print("{}", mmioStore() ? "\tPPC_MM_STORE_U64(" : "\tPPC_STORE_U64(");
@@ -1908,6 +1915,10 @@ bool Recompiler::Recompile(
         println("\tsimde_mm_store_ps({}.f32, simde_mm_max_ps(simde_mm_load_ps({}.f32), simde_mm_load_ps({}.f32)));", v(insn.operands[0]), v(insn.operands[1]), v(insn.operands[2]));
         break;
 
+    case PPC_INST_VMAXSB:
+        println("\tsimde_mm_store_si128((simde__m128i*){}.s8, simde_mm_max_epi8(simde_mm_load_si128((simde__m128i*){}.s8), simde_mm_load_si128((simde__m128i*){}.s8)));", v(insn.operands[0]), v(insn.operands[1]), v(insn.operands[2]));
+        break;
+
     case PPC_INST_VMAXSW:
         println("\tsimde_mm_store_si128((simde__m128i*){}.u32, simde_mm_max_epi32(simde_mm_load_si128((simde__m128i*){}.u32), simde_mm_load_si128((simde__m128i*){}.u32)));", v(insn.operands[0]), v(insn.operands[1]), v(insn.operands[2]));
         break;
@@ -1995,9 +2006,30 @@ bool Recompiler::Recompile(
     }
 
     case PPC_INST_VPKD3D128:
+    {
         // TODO: vectorize somehow?
         // NOTE: handling vector reversal here too
         printSetFlushMode(true);
+
+        // float16_2 and float16_4 differ only in which components they take and
+        // where those land, so the conversion itself lives in one place.
+        auto packHalf = [&](size_t dest, size_t source)
+            {
+                // Strip sign from source
+                println("\t{}.u32 = ({}.u32[{}]&0x7FFFFFFF);", temp(), v(insn.operands[1]), source);
+                // If |source| is > 65504, clamp output to 0x7FFF, else save 8 exponent bits
+                println("\t{0}.u8[0] = ({1}.f32 != {1}.f32) || ({1}.f32 > 65504.0f) ? 0xFF : (({2}.u32[{3}]&0x7f800000)>>23);", vTemp(), temp(), v(insn.operands[1]), source);
+                // If 8 exponent bits were saved, it can only be 0x8E at most
+                // If saved, save first 10 bits of mantissa
+                println("\t{}.u16 = {}.u8[0] != 0xFF ? (({}.u32[{}]&0x7FE000)>>13) : 0x0;", temp(), vTemp(), v(insn.operands[1]), source);
+                // If saved and > 127-15, exponent is converted from 8 to 5-bit by subtracting 0x70
+                // If saved but not > 127-15, clamp exponent at 0, add 0x400 to mantissa and shift right by (0x71-exponent)
+                // If right shift is greater than 31 bits, manually clamp mantissa to 0 or else the output of the shift will be wrong
+                println("\t{0}.u16[{1}] = {2}.u8[0] != 0xFF ? ({2}.u8[0] > 0x70 ? ((({2}.u8[0]-0x70)<<10)+{3}.u16) : (0x71-{2}.u8[0] > 31 ? 0x0 : ((0x400+{3}.u16)>>(0x71-{2}.u8[0])))) : 0x7FFF;", v(insn.operands[0]), dest, vTemp(), temp());
+                // Add back original sign
+                println("\t{}.u16[{}] |= (({}.u32[{}]&0x80000000)>>16);", v(insn.operands[0]), dest, v(insn.operands[1]), source);
+            };
+
         switch (insn.operands[2])
         {
         case 0: // D3D color
@@ -2014,26 +2046,47 @@ bool Recompiler::Recompile(
             println("\t{}.u32[{}] = {}.u32;", v(insn.operands[0]), insn.operands[4], temp());
             break;
 
+        case 2: // 2_10_10_10: x, y, z signed 10-bit from the bottom up, w unsigned 2-bit on top
+            // The inverse of the unpack: each component is expected in the mantissa
+            // of 3.0f, so the field is the low bits of the float. x, y and z
+            // saturate to [-511, 511] and w to [0, 3]; a NaN packs as the
+            // minimum (0x200 for x, y and z, 0 for w).
+            if (insn.operands[3] != 1)
+                fmt::println("Unexpected 2_10_10_10 pack instruction at {:X}", base);
+
+            for (size_t i = 0; i < 4; i++)
+            {
+                constexpr size_t lanes[] = { 3, 2, 1, 0 };          // x, y, z, w
+                constexpr size_t shifts[] = { 0, 10, 20, 30 };
+                constexpr int32_t minimums[] = { -511, -511, -511, 0 };
+                constexpr int32_t maximums[] = { 511, 511, 511, 3 };
+                constexpr int32_t nans[] = { -512, -512, -512, 0 };
+                constexpr uint32_t masks[] = { 0x3FF, 0x3FF, 0x3FF, 0x3 };
+
+                // Positive floats order like their bits, so the clamp works on the
+                // bits relative to 3.0f; negative floats go straight to the minimum.
+                println("\t{0}.s32[{1}] = int32_t({2}.u32[{3}]) < 0 ? {4} : int32_t({2}.u32[{3}]) - 0x40400000;", vTemp(), i, v(insn.operands[1]), lanes[i], minimums[i]);
+                println("\t{0}.s32[{1}] = {2}.f32[{3}] != {2}.f32[{3}] ? {4} : ({0}.s32[{1}] < {5} ? {5} : ({0}.s32[{1}] > {6} ? {6} : {0}.s32[{1}]));",
+                    vTemp(), i, v(insn.operands[1]), lanes[i], nans[i], minimums[i], maximums[i]);
+                println("\t{}.u32 {}= (uint32_t({}.s32[{}]) & 0x{:X}) << {};", temp(), i == 0 ? "" : "|", vTemp(), i, masks[i], shifts[i]);
+            }
+            println("\t{}.u32[{}] = {}.u32;", v(insn.operands[0]), insn.operands[4], temp());
+            break;
+
+        case 3: // float16_2: x and y into the two halves of one word
+            if (insn.operands[3] != 1)
+                fmt::println("Unexpected float16_2 pack instruction at {:X}", base);
+
+            for (size_t i = 2; i < 4; i++)
+                packHalf((i - 2) + (2 * insn.operands[4]), i);
+            break;
+
         case 5: // float16_4
             if (insn.operands[3] != 2 || insn.operands[4] > 2)
                 fmt::println("Unexpected float16_4 pack instruction at {:X}", base);
 
             for (size_t i = 0; i < 4; i++)
-            {
-        		// Strip sign from source
-        		println("\t{}.u32 = ({}.u32[{}]&0x7FFFFFFF);", temp(), v(insn.operands[1]), i);
-        		// If |source| is > 65504, clamp output to 0x7FFF, else save 8 exponent bits 
-        		println("\t{0}.u8[0] = ({1}.f32 != {1}.f32) || ({1}.f32 > 65504.0f) ? 0xFF : (({2}.u32[{3}]&0x7f800000)>>23);", vTemp(), temp(), v(insn.operands[1]), i);
-        		// If 8 exponent bits were saved, it can only be 0x8E at most
-        		// If saved, save first 10 bits of mantissa
-        		println("\t{}.u16 = {}.u8[0] != 0xFF ? (({}.u32[{}]&0x7FE000)>>13) : 0x0;", temp(), vTemp(), v(insn.operands[1]), i);
-        		// If saved and > 127-15, exponent is converted from 8 to 5-bit by subtracting 0x70
-        		// If saved but not > 127-15, clamp exponent at 0, add 0x400 to mantissa and shift right by (0x71-exponent)
-        		// If right shift is greater than 31 bits, manually clamp mantissa to 0 or else the output of the shift will be wrong
-        		println("\t{0}.u16[{1}] = {2}.u8[0] != 0xFF ? ({2}.u8[0] > 0x70 ? ((({2}.u8[0]-0x70)<<10)+{3}.u16) : (0x71-{2}.u8[0] > 31 ? 0x0 : ((0x400+{3}.u16)>>(0x71-{2}.u8[0])))) : 0x7FFF;", v(insn.operands[0]), i+(2*insn.operands[4]), vTemp(), temp());
-        		// Add back original sign
-        		println("\t{}.u16[{}] |= (({}.u32[{}]&0x80000000)>>16);", v(insn.operands[0]), i+(2*insn.operands[4]), v(insn.operands[1]), i);
-            }
+                packHalf(i + (2 * insn.operands[4]), i);
             break;
 
         default:
@@ -2041,6 +2094,7 @@ bool Recompiler::Recompile(
             break;
         }
         break;
+    }
 
     case PPC_INST_VPKSHUS:
     case PPC_INST_VPKSHUS128:
@@ -2186,6 +2240,12 @@ bool Recompiler::Recompile(
         println("\tsimde_mm_store_si128((simde__m128i*){}.u8, simde_mm_sub_epi16(simde_mm_load_si128((simde__m128i*){}.u8), simde_mm_load_si128((simde__m128i*){}.u8)));", v(insn.operands[0]), v(insn.operands[1]), v(insn.operands[2]));
         break;
 
+    case PPC_INST_VSUBUWS:
+        // TODO: vectorize
+        for (size_t i = 0; i < 4; i++)
+            println("\t{}.u32[{}] = {}.u32[{}] > {}.u32[{}] ? {}.u32[{}] - {}.u32[{}] : 0;", v(insn.operands[0]), i, v(insn.operands[1]), i, v(insn.operands[2]), i, v(insn.operands[1]), i, v(insn.operands[2]), i);
+        break;
+
     case PPC_INST_VUPKD3D128:
         // TODO: vectorize somehow?
         // NOTE: handling vector reversal here too
@@ -2209,6 +2269,20 @@ bool Recompiler::Recompile(
             }
             println("\t{}.f32[1] = 0.0f;", vTemp());
             println("\t{}.f32[0] = 1.0f;", vTemp());
+            println("\t{} = {};", v(insn.operands[0]), vTemp());
+            break;
+
+        case 2: // 2_10_10_10: x, y, z signed 10-bit from the bottom up, w unsigned 2-bit on top
+            // Like the other formats this only places each field in the mantissa:
+            // x, y and z, sign-extended, are added to 3.0f and w to 1.0f, and the
+            // caller scales and biases the result itself.
+            println("\t{}.u32 = {}.u32[0];", temp(), v(insn.operands[1]));
+            for (size_t i = 0; i < 3; i++)
+            {
+                constexpr size_t shifts[] = { 22, 12, 2 };      // x, y, z
+                println("\t{}.u32[{}] = 0x40400000 + uint32_t(int32_t({}.u32 << {}) >> 22);", vTemp(), 3 - i, temp(), shifts[i]);
+            }
+            println("\t{}.u32[0] = 0x3F800000 + ({}.u32 >> 30);", vTemp(), temp());
             println("\t{} = {};", v(insn.operands[0]), vTemp());
             break;
 
