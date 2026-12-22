@@ -247,6 +247,12 @@ XenonRecomp [input testing directory path] [input PPC context header file path] 
 
 Once the files are generated, refresh XenonTests' CMake cache to make them appear in the project. The tests can then be executed to compare the results of instructions against the expected values.
 
+The unit tests in `XenonTests/unit` do not require any external files. They are built along with the project and can be executed using CTest:
+
+```
+ctest --test-dir [build directory path] --output-on-failure
+```
+
 ## Building
 
 The project requires CMake 3.20 or later and Clang 18 or later to build. Since the repository includes submodules, ensure you clone it recursively.

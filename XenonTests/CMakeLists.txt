@@ -1,3 +1,5 @@
+add_subdirectory(unit)
+
 project("XenonTests")
 
 file(GLOB TEST_FILES *.cpp)
