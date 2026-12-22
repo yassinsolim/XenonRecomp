@@ -12,7 +12,7 @@ void TestRecompiler::Analyse(const std::string_view& testName)
         uint8_t* data = section.data;
         uint8_t* dataEnd = section.data + section.size;
 
-        while (data < dataEnd)
+        while (dataEnd - data >= 4)
         {
             if (*(uint32_t*)data == 0)
             {
@@ -97,7 +97,14 @@ void TestRecompiler::RecompileTests(const char* srcDirectoryPath, const char* ds
         }
     }
 
-    FILE* file = fopen(fmt::format("{}/main.cpp", dstDirectoryPath).c_str(), "w");
+    const auto mainFilePath = fmt::format("{}/main.cpp", dstDirectoryPath);
+    FILE* file = fopen(mainFilePath.c_str(), "w");
+    if (file == nullptr)
+    {
+        fmt::println("ERROR: Unable to write {}", mainFilePath);
+        return;
+    }
+
     std::string main;
 
     fmt::println(file, "#define PPC_CONFIG_H_INCLUDED");

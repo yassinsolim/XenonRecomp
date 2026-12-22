@@ -43,9 +43,14 @@ int main(int argc, char* argv[])
 
         recompiler.Recompile(headerFilePath);
     }
-    else
+    else if (std::filesystem::is_directory(path))
     {
         TestRecompiler::RecompileTests(path, argv[2]);
+    }
+    else
+    {
+        fmt::println("ERROR: \"{}\" does not exist", path);
+        return EXIT_FAILURE;
     }
 
     return EXIT_SUCCESS;

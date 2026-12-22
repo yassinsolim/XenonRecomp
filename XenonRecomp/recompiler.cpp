@@ -12,7 +12,21 @@ static uint64_t ComputeMask(uint32_t mstart, uint32_t mstop)
 
 bool Recompiler::LoadConfig(const std::string_view& configFilePath)
 {
-    config.Load(configFilePath);
+    try
+    {
+        config.Load(configFilePath);
+    }
+    catch (const toml::parse_error& error)
+    {
+        const auto& source = error.source();
+        fmt::println("ERROR: Unable to parse {}({}): {}", source.path != nullptr ? *source.path : std::string(configFilePath), source.begin.line, error.description());
+        return false;
+    }
+    catch (const std::exception& error)
+    {
+        fmt::println("ERROR: Invalid configuration, {}", error.what());
+        return false;
+    }
 
     std::vector<uint8_t> file;
     if (!config.patchedFilePath.empty())
@@ -21,6 +35,11 @@ bool Recompiler::LoadConfig(const std::string_view& configFilePath)
     if (file.empty())
     {
         file = LoadFile((config.directoryPath + config.filePath).c_str());
+        if (file.empty())
+        {
+            fmt::println("ERROR: Unable to load the XEX file {}", config.directoryPath + config.filePath);
+            return false;
+        }
 
         if (!config.patchFilePath.empty())
         {
@@ -31,7 +50,7 @@ bool Recompiler::LoadConfig(const std::string_view& configFilePath)
                 auto result = XexPatcher::apply(file.data(), file.size(), patchFile.data(), patchFile.size(), outBytes, false);
                 if (result == XexPatcher::Result::Success)
                 {
-                    std::exchange(file, outBytes);
+                    file = std::move(outBytes);
 
                     if (!config.patchedFilePath.empty())
                     {
@@ -90,6 +109,12 @@ bool Recompiler::LoadConfig(const std::string_view& configFilePath)
     }
 
     image = Image::ParseImage(file.data(), file.size());
+    if (image.data == nullptr)
+    {
+        fmt::println("ERROR: The input file is not a valid XEX or ELF image");
+        return false;
+    }
+
     return true;
 }
 
@@ -174,23 +199,30 @@ void Recompiler::Analyse()
         image.symbols.emplace(fmt::format("sub_{:X}", address), address, size, Symbol_Function);
     }
 
-    auto& pdata = *image.Find(".pdata");
-    size_t count = pdata.size / sizeof(IMAGE_CE_RUNTIME_FUNCTION);
-    auto* pf = (IMAGE_CE_RUNTIME_FUNCTION*)pdata.data;
-    for (size_t i = 0; i < count; i++)
+    if (const auto* pdata = image.Find(".pdata"))
     {
-        auto fn = pf[i];
-        fn.BeginAddress = ByteSwap(fn.BeginAddress);
-        fn.Data = ByteSwap(fn.Data);
-
-        if (image.symbols.find(fn.BeginAddress) == image.symbols.end())
+        const size_t count = pdata->size / sizeof(IMAGE_CE_RUNTIME_FUNCTION);
+        const auto* pf = (IMAGE_CE_RUNTIME_FUNCTION*)pdata->data;
+        for (size_t i = 0; i < count; i++)
         {
-            auto& f = functions.emplace_back();
-            f.base = fn.BeginAddress;
-            f.size = fn.FunctionLength * 4;
+            auto fn = pf[i];
+            fn.BeginAddress = ByteSwap(fn.BeginAddress);
+            fn.Data = ByteSwap(fn.Data);
 
-            image.symbols.emplace(fmt::format("sub_{:X}", f.base), f.base, f.size, Symbol_Function);
+            // Entries without a length are left for the analysis below.
+            if (fn.FunctionLength != 0 && image.symbols.find(fn.BeginAddress) == image.symbols.end())
+            {
+                auto& f = functions.emplace_back();
+                f.base = fn.BeginAddress;
+                f.size = fn.FunctionLength * 4;
+
+                image.symbols.emplace(fmt::format("sub_{:X}", f.base), f.base, f.size, Symbol_Function);
+            }
         }
+    }
+    else
+    {
+        fmt::println("The image has no .pdata section, function boundaries are based on analysis only");
     }
 
     for (const auto& section : image.sections)
@@ -203,7 +235,7 @@ void Recompiler::Analyse()
         uint8_t* data = section.data;
         uint8_t* dataEnd = section.data + section.size;
 
-        while (data < dataEnd)
+        while (dataEnd - data >= 4)
         {
             uint32_t insn = ByteSwap(*(uint32_t*)data);
             if (PPC_OP(insn) == PPC_OP_B && PPC_BL(insn))
@@ -222,7 +254,7 @@ void Recompiler::Analyse()
 
         data = section.data;
 
-        while (data < dataEnd)
+        while (dataEnd - data >= 4)
         {
             auto invalidInstr = config.invalidInstructions.find(ByteSwap(*(uint32_t*)data));
             if (invalidInstr != config.invalidInstructions.end())
@@ -363,10 +395,10 @@ bool Recompiler::Recompile(
             return "ea";
         };
 
-    // TODO (Sajid): Check for out of bounds access
+    // The next instruction can only be inspected if it is still a part of this function.
     auto mmioStore = [&]() -> bool
         {
-            return *(data + 1) == c_eieio;
+            return base + 4 < fn.base + fn.size && *(data + 1) == c_eieio;
         };
 
     auto printFunctionCall = [&](uint32_t address)
@@ -404,20 +436,25 @@ bool Recompiler::Recompile(
             }
         };
 
-    auto printConditionalBranch = [&](bool not_, const std::string_view& cond)
+    auto printBranchIf = [&](const std::string_view& condition, uint32_t address)
         {
-            if (insn.operands[1] < fn.base || insn.operands[1] >= fn.base + fn.size)
+            if (address < fn.base || address >= fn.base + fn.size)
             {
-                println("\tif ({}{}.{}) {{", not_ ? "!" : "", cr(insn.operands[0]), cond);
+                println("\tif ({}) {{", condition);
                 print("\t");
-                printFunctionCall(insn.operands[1]);
+                printFunctionCall(address);
                 println("\t\treturn;");
                 println("\t}}");
             }
             else
             {
-                println("\tif ({}{}.{}) goto loc_{:X};", not_ ? "!" : "", cr(insn.operands[0]), cond, insn.operands[1]);
+                println("\tif ({}) goto loc_{:X};", condition, address);
             }
+        };
+
+    auto printConditionalBranch = [&](bool not_, const std::string_view& cond)
+        {
+            printBranchIf(fmt::format("{}{}.{}", not_ ? "!" : "", cr(insn.operands[0]), cond), insn.operands[1]);
         };
 
     auto printSetFlushMode = [&](bool enable)
@@ -609,7 +646,8 @@ bool Recompiler::Recompile(
     case PPC_INST_BCTR:
         if (switchTable != config.switchTables.end())
         {
-            println("\tswitch ({}.u64) {{", r(switchTable->second.r));
+            // The bounds check preceding the jump is a 32-bit compare, the upper half can contain anything.
+            println("\tswitch ({}.u32) {{", r(switchTable->second.r));
 
             for (size_t i = 0; i < switchTable->second.labels.size(); i++)
             {
@@ -649,7 +687,7 @@ bool Recompiler::Recompile(
 
     case PPC_INST_BDZ:
         println("\t--{}.u64;", ctr());
-        println("\tif ({}.u32 == 0) goto loc_{:X};", ctr(), insn.operands[0]);
+        printBranchIf(fmt::format("{}.u32 == 0", ctr()), insn.operands[0]);
         break;
 
     case PPC_INST_BDZLR:
@@ -659,14 +697,16 @@ bool Recompiler::Recompile(
 
     case PPC_INST_BDNZ:
         println("\t--{}.u64;", ctr());
-        println("\tif ({}.u32 != 0) goto loc_{:X};", ctr(), insn.operands[0]);
+        printBranchIf(fmt::format("{}.u32 != 0", ctr()), insn.operands[0]);
         break;
 
     case PPC_INST_BDNZF:
-        // NOTE: assuming eq here as a shortcut because all the instructions in the game do that
+    {
+        constexpr std::string_view fields[] = { "lt", "gt", "eq", "so" };
         println("\t--{}.u64;", ctr());
-        println("\tif ({}.u32 != 0 && !{}.eq) goto loc_{:X};", ctr(), cr(insn.operands[0] / 4), insn.operands[1]);
+        printBranchIf(fmt::format("{}.u32 != 0 && !{}.{}", ctr(), cr(insn.operands[0] / 4), fields[insn.operands[0] % 4]), insn.operands[1]);
         break;
+    }
 
     case PPC_INST_BEQ:
         printConditionalBranch(false, "eq");
@@ -748,6 +788,8 @@ bool Recompiler::Recompile(
 
     case PPC_INST_CLRLDI:
         println("\t{}.u64 = {}.u64 & 0x{:X};", r(insn.operands[0]), r(insn.operands[1]), (1ull << (64 - insn.operands[2])) - 1);
+        if (strchr(insn.opcode->name, '.'))
+            println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
         break;
 
     case PPC_INST_CLRLWI:
@@ -790,10 +832,14 @@ bool Recompiler::Recompile(
 
     case PPC_INST_CNTLZD:
         println("\t{0}.u64 = {1}.u64 == 0 ? 64 : __builtin_clzll({1}.u64);", r(insn.operands[0]), r(insn.operands[1]));
+        if (strchr(insn.opcode->name, '.'))
+            println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
         break;
 
     case PPC_INST_CNTLZW:
         println("\t{0}.u64 = {1}.u32 == 0 ? 32 : __builtin_clz({1}.u32);", r(insn.operands[0]), r(insn.operands[1]));
+        if (strchr(insn.opcode->name, '.'))
+            println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
         break;
 
     case PPC_INST_DB16CYC:
@@ -826,24 +872,28 @@ bool Recompiler::Recompile(
         println("{}.u32) & ~127), 0, 128);", r(insn.operands[1]));
         break;
 
+    // NOTE: PPC leaves division by zero and overflowing division undefined without trapping, whereas x86 raises an exception.
+    // Both return zero, as they do in Xenia.
     case PPC_INST_DIVD:
-        println("\t{}.s64 = {}.s64 / {}.s64;", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
+        println("\t{0}.s64 = ({2}.s64 == 0 || ({1}.s64 == LLONG_MIN && {2}.s64 == -1)) ? 0 : {1}.s64 / {2}.s64;", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
+        if (strchr(insn.opcode->name, '.'))
+            println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
         break;
 
     case PPC_INST_DIVDU:
-        println("\t{}.u64 = {}.u64 / {}.u64;", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
+        println("\t{0}.u64 = {2}.u64 == 0 ? 0 : {1}.u64 / {2}.u64;", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
         if (strchr(insn.opcode->name, '.'))
             println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
         break;
 
     case PPC_INST_DIVW:
-        println("\t{}.s32 = {}.s32 / {}.s32;", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
+        println("\t{0}.s32 = ({2}.s32 == 0 || ({1}.s32 == INT_MIN && {2}.s32 == -1)) ? 0 : {1}.s32 / {2}.s32;", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
         if (strchr(insn.opcode->name, '.'))
             println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
         break;
 
     case PPC_INST_DIVWU:
-        println("\t{}.u32 = {}.u32 / {}.u32;", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
+        println("\t{0}.u32 = {2}.u32 == 0 ? 0 : {1}.u32 / {2}.u32;", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
         if (strchr(insn.opcode->name, '.'))
             println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
         break;
@@ -897,12 +947,13 @@ bool Recompiler::Recompile(
 
     case PPC_INST_FCTID:
         printSetFlushMode(false);
-        println("\t{}.s64 = ({}.f64 > double(LLONG_MAX)) ? LLONG_MAX : simde_mm_cvtsd_si64(simde_mm_load_sd(&{}.f64));", f(insn.operands[0]), f(insn.operands[1]), f(insn.operands[1]));
+        // double(LLONG_MAX) rounds up to 2^63, which is already out of range.
+        println("\t{}.s64 = ({}.f64 >= double(LLONG_MAX)) ? LLONG_MAX : simde_mm_cvtsd_si64(simde_mm_load_sd(&{}.f64));", f(insn.operands[0]), f(insn.operands[1]), f(insn.operands[1]));
         break;
 
     case PPC_INST_FCTIDZ:
         printSetFlushMode(false);
-        println("\t{}.s64 = ({}.f64 > double(LLONG_MAX)) ? LLONG_MAX : simde_mm_cvttsd_si64(simde_mm_load_sd(&{}.f64));", f(insn.operands[0]), f(insn.operands[1]), f(insn.operands[1]));
+        println("\t{}.s64 = ({}.f64 >= double(LLONG_MAX)) ? LLONG_MAX : simde_mm_cvttsd_si64(simde_mm_load_sd(&{}.f64));", f(insn.operands[0]), f(insn.operands[1]), f(insn.operands[1]));
         break;
 
     case PPC_INST_FCTIWZ:
@@ -1255,8 +1306,13 @@ bool Recompiler::Recompile(
         break;
 
     case PPC_INST_MFOCRF:
-        // TODO: don't hardcode to cr6
-        println("\t{}.u64 = ({}.lt << 7) | ({}.gt << 6) | ({}.eq << 5) | ({}.so << 4);", r(insn.operands[0]), cr(6), cr(6), cr(6), cr(6));
+        println("\t{}.u64 = 0;", r(insn.operands[0]));
+        for (size_t i = 0; i < 32; i++)
+        {
+            constexpr std::string_view fields[] = { "lt", "gt", "eq", "so" };
+            if ((insn.operands[1] & (0x80 >> (i / 4))) != 0)
+                println("\t{}.u64 |= {}.{} ? 0x{:X} : 0;", r(insn.operands[0]), cr(i / 4), fields[i % 4], 1u << (31 - i));
+        }
         break;
 
     case PPC_INST_MFTB:
@@ -1303,6 +1359,8 @@ bool Recompiler::Recompile(
 
     case PPC_INST_MULHW:
         println("\t{}.s64 = (int64_t({}.s32) * int64_t({}.s32)) >> 32;", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
+        if (strchr(insn.opcode->name, '.'))
+            println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
         break;
 
     case PPC_INST_MULHWU:
@@ -1313,6 +1371,8 @@ bool Recompiler::Recompile(
 
     case PPC_INST_MULLD:
         println("\t{}.s64 = {}.s64 * {}.s64;", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
+        if (strchr(insn.opcode->name, '.'))
+            println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
         break;
 
     case PPC_INST_MULLI:
@@ -1327,6 +1387,8 @@ bool Recompiler::Recompile(
 
     case PPC_INST_NAND:
         println("\t{}.u64 = ~({}.u64 & {}.u64);", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
+        if (strchr(insn.opcode->name, '.'))
+            println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
         break;
 
     case PPC_INST_NEG:
@@ -1341,6 +1403,8 @@ bool Recompiler::Recompile(
 
     case PPC_INST_NOR:
         println("\t{}.u64 = ~({}.u64 | {}.u64);", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
+        if (strchr(insn.opcode->name, '.'))
+            println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
         break;
 
     case PPC_INST_NOT:
@@ -1357,6 +1421,8 @@ bool Recompiler::Recompile(
 
     case PPC_INST_ORC:
         println("\t{}.u64 = {}.u64 | ~{}.u64;", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
+        if (strchr(insn.opcode->name, '.'))
+            println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
         break;
 
     case PPC_INST_ORI:
@@ -1369,23 +1435,34 @@ bool Recompiler::Recompile(
 
     case PPC_INST_RLDICL:
         println("\t{}.u64 = __builtin_rotateleft64({}.u64, {}) & 0x{:X};", r(insn.operands[0]), r(insn.operands[1]), insn.operands[2], ComputeMask(insn.operands[3], 63));
+        if (strchr(insn.opcode->name, '.'))
+            println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
         break;
 
     case PPC_INST_RLDICR:
         println("\t{}.u64 = __builtin_rotateleft64({}.u64, {}) & 0x{:X};", r(insn.operands[0]), r(insn.operands[1]), insn.operands[2], ComputeMask(0, insn.operands[3]));
+        if (strchr(insn.opcode->name, '.'))
+            println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
         break;
 
     case PPC_INST_RLDIMI:
     {
         const uint64_t mask = ComputeMask(insn.operands[3], ~insn.operands[2]);
         println("\t{}.u64 = (__builtin_rotateleft64({}.u64, {}) & 0x{:X}) | ({}.u64 & 0x{:X});", r(insn.operands[0]), r(insn.operands[1]), insn.operands[2], mask, r(insn.operands[0]), ~mask);
+        if (strchr(insn.opcode->name, '.'))
+            println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
         break;
     }
 
     case PPC_INST_RLWIMI:
     {
         const uint64_t mask = ComputeMask(insn.operands[3] + 32, insn.operands[4] + 32);
-        println("\t{}.u64 = (__builtin_rotateleft32({}.u32, {}) & 0x{:X}) | ({}.u64 & 0x{:X});", r(insn.operands[0]), r(insn.operands[1]), insn.operands[2], mask, r(insn.operands[0]), ~mask);
+        if (insn.operands[3] <= insn.operands[4])
+            println("\t{}.u64 = (__builtin_rotateleft32({}.u32, {}) & 0x{:X}) | ({}.u64 & 0x{:X});", r(insn.operands[0]), r(insn.operands[1]), insn.operands[2], mask, r(insn.operands[0]), ~mask);
+        else // the mask wraps around to the upper half, which receives a copy of the rotated word
+            println("\t{}.u64 = (__builtin_rotateleft64({}.u32 | ({}.u64 << 32), {}) & 0x{:X}) | ({}.u64 & 0x{:X});", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[1]), insn.operands[2], mask, r(insn.operands[0]), ~mask);
+        if (strchr(insn.opcode->name, '.'))
+            println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
         break;
     }
 
@@ -1397,10 +1474,14 @@ bool Recompiler::Recompile(
 
     case PPC_INST_ROTLDI:
         println("\t{}.u64 = __builtin_rotateleft64({}.u64, {});", r(insn.operands[0]), r(insn.operands[1]), insn.operands[2]);
+        if (strchr(insn.opcode->name, '.'))
+            println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
         break;
 
     case PPC_INST_ROTLW:
         println("\t{}.u64 = __builtin_rotateleft32({}.u32, {}.u8 & 0x1F);", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
+        if (strchr(insn.opcode->name, '.'))
+            println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
         break;
 
     case PPC_INST_ROTLWI:
@@ -1411,6 +1492,8 @@ bool Recompiler::Recompile(
 
     case PPC_INST_SLD:
         println("\t{}.u64 = {}.u8 & 0x40 ? 0 : ({}.u64 << ({}.u8 & 0x7F));", r(insn.operands[0]), r(insn.operands[2]), r(insn.operands[1]), r(insn.operands[2]));
+        if (strchr(insn.opcode->name, '.'))
+            println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
         break;
 
     case PPC_INST_SLW:
@@ -1421,9 +1504,10 @@ bool Recompiler::Recompile(
 
     case PPC_INST_SRAD:
         println("\t{}.u64 = {}.u64 & 0x7F;", temp(), r(insn.operands[2]));
-        println("\tif ({}.u64 > 0x3F) {}.u64 = 0x3F;", temp(), temp());
-        println("\t{}.ca = ({}.s64 < 0) & ((({}.s64 >> {}.u64) << {}.u64) != {}.s64);", xer(), r(insn.operands[1]), r(insn.operands[1]), temp(), temp(), r(insn.operands[1]));
-        println("\t{}.s64 = {}.s64 >> {}.u64;", r(insn.operands[0]), r(insn.operands[1]), temp());
+        println("\t{0}.ca = ({1}.s64 < 0) && ({2}.u64 > 0x3F || ({1}.u64 & ((1ull << {2}.u64) - 1)) != 0);", xer(), r(insn.operands[1]), temp());
+        println("\t{0}.s64 = {1}.s64 >> ({2}.u64 > 0x3F ? 0x3F : {2}.u64);", r(insn.operands[0]), r(insn.operands[1]), temp());
+        if (strchr(insn.opcode->name, '.'))
+            println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
         break;
 
     case PPC_INST_SRADI:
@@ -1437,13 +1521,14 @@ bool Recompiler::Recompile(
             println("\t{}.ca = 0;", xer());
             println("\t{}.s64 = {}.s64;", r(insn.operands[0]), r(insn.operands[1]));
         }
+        if (strchr(insn.opcode->name, '.'))
+            println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
         break;
 
     case PPC_INST_SRAW:
         println("\t{}.u32 = {}.u32 & 0x3F;", temp(), r(insn.operands[2]));
-        println("\tif ({}.u32 > 0x1F) {}.u32 = 0x1F;", temp(), temp());
-        println("\t{}.ca = ({}.s32 < 0) & ((({}.s32 >> {}.u32) << {}.u32) != {}.s32);", xer(), r(insn.operands[1]), r(insn.operands[1]), temp(), temp(), r(insn.operands[1]));
-        println("\t{}.s64 = {}.s32 >> {}.u32;", r(insn.operands[0]), r(insn.operands[1]), temp());
+        println("\t{0}.ca = ({1}.s32 < 0) && ({1}.u32 & ((1ull << {2}.u32) - 1)) != 0;", xer(), r(insn.operands[1]), temp());
+        println("\t{}.s64 = int64_t({}.s32) >> {}.u32;", r(insn.operands[0]), r(insn.operands[1]), temp());
         if (strchr(insn.opcode->name, '.'))
             println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
         break;
@@ -1465,6 +1550,8 @@ bool Recompiler::Recompile(
 
     case PPC_INST_SRD:
         println("\t{}.u64 = {}.u8 & 0x40 ? 0 : ({}.u64 >> ({}.u8 & 0x7F));", r(insn.operands[0]), r(insn.operands[2]), r(insn.operands[1]), r(insn.operands[2]));
+        if (strchr(insn.opcode->name, '.'))
+            println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
         break;
 
     case PPC_INST_SRW:
@@ -1873,10 +1960,14 @@ bool Recompiler::Recompile(
 
     case PPC_INST_VCMPGTUB:
         println("\tsimde_mm_store_si128((simde__m128i*){}.u8, simde_mm_cmpgt_epu8(simde_mm_load_si128((simde__m128i*){}.u8), simde_mm_load_si128((simde__m128i*){}.u8)));", v(insn.operands[0]), v(insn.operands[1]), v(insn.operands[2]));
+        if (strchr(insn.opcode->name, '.'))
+            println("\t{}.setFromMask(simde_mm_load_si128((simde__m128i*){}.u8), 0xFFFF);", cr(6), v(insn.operands[0]));
         break;
 
     case PPC_INST_VCMPGTUH:
         println("\tsimde_mm_store_si128((simde__m128i*){}.u8, simde_mm_cmpgt_epu16(simde_mm_load_si128((simde__m128i*){}.u16), simde_mm_load_si128((simde__m128i*){}.u16)));", v(insn.operands[0]), v(insn.operands[1]), v(insn.operands[2]));
+        if (strchr(insn.opcode->name, '.'))
+            println("\t{}.setFromMask(simde_mm_load_si128((simde__m128i*){}.u8), 0xFFFF);", cr(6), v(insn.operands[0]));
         break;
 
     case PPC_INST_VEXPTEFP:
@@ -2030,10 +2121,13 @@ bool Recompiler::Recompile(
         		// If saved and > 127-15, exponent is converted from 8 to 5-bit by subtracting 0x70
         		// If saved but not > 127-15, clamp exponent at 0, add 0x400 to mantissa and shift right by (0x71-exponent)
         		// If right shift is greater than 31 bits, manually clamp mantissa to 0 or else the output of the shift will be wrong
-        		println("\t{0}.u16[{1}] = {2}.u8[0] != 0xFF ? ({2}.u8[0] > 0x70 ? ((({2}.u8[0]-0x70)<<10)+{3}.u16) : (0x71-{2}.u8[0] > 31 ? 0x0 : ((0x400+{3}.u16)>>(0x71-{2}.u8[0])))) : 0x7FFF;", v(insn.operands[0]), i+(2*insn.operands[4]), vTemp(), temp());
+        		// The result is staged in the unused half of the temporary as the destination can be the same register as the source
+        		println("\t{0}.u16[{1}] = {0}.u8[0] != 0xFF ? ({0}.u8[0] > 0x70 ? ((({0}.u8[0]-0x70)<<10)+{2}.u16) : (0x71-{0}.u8[0] > 31 ? 0x0 : ((0x400+{2}.u16)>>(0x71-{0}.u8[0])))) : 0x7FFF;", vTemp(), i+4, temp());
         		// Add back original sign
-        		println("\t{}.u16[{}] |= (({}.u32[{}]&0x80000000)>>16);", v(insn.operands[0]), i+(2*insn.operands[4]), v(insn.operands[1]), i);
+        		println("\t{}.u16[{}] |= (({}.u32[{}]&0x80000000)>>16);", vTemp(), i+4, v(insn.operands[1]), i);
             }
+            for (size_t i = 0; i < 2; i++)
+                println("\t{}.u32[{}] = {}.u32[{}];", v(insn.operands[0]), i+insn.operands[4], vTemp(), i+2);
             break;
 
         default:
@@ -2286,6 +2380,15 @@ bool Recompiler::Recompile(const Function& fn)
 {
     auto base = fn.base;
     auto end = base + fn.size;
+
+    const auto* section = image.FindSection(base);
+    const bool isInsideSection = fn.size == 0 || (section != nullptr && ((fn.size + 3) & ~size_t(3)) <= section->base + section->size - base);
+    if (!isInsideSection)
+    {
+        fmt::println("ERROR: Function at {:X} with size {:X} is not inside a section", base, fn.size);
+        end = base;
+    }
+
     auto* data = (uint32_t*)image.Find(base);
 
     static std::unordered_set<size_t> labels;
@@ -2378,7 +2481,7 @@ bool Recompiler::Recompile(const Function& fn)
     }
     else
     {
-        name = fmt::format("sub_{}", fn.base);
+        name = fmt::format("sub_{:X}", fn.base);
     }
 
 #ifdef XENON_RECOMP_USE_ALIAS
@@ -2387,6 +2490,9 @@ bool Recompiler::Recompile(const Function& fn)
 
     println("PPC_FUNC_IMPL(__imp__{}) {{", name);
     println("\tPPC_FUNC_PROLOGUE();");
+
+    if (!isInsideSection)
+        println("\t__builtin_debugtrap();");
 
     auto switchTable = config.switchTables.end();
     bool allRecompiled = true;
@@ -2424,7 +2530,7 @@ bool Recompiler::Recompile(const Function& fn)
         }
         else
         {
-            if (insn.opcode->id == PPC_INST_BCTR && (*(data - 1) == 0x07008038 || *(data - 1) == 0x00000060) && switchTable == config.switchTables.end())
+            if (insn.opcode->id == PPC_INST_BCTR && base != fn.base && (*(data - 1) == 0x07008038 || *(data - 1) == 0x00000060) && switchTable == config.switchTables.end())
                 fmt::println("Found a switch jump table at {:X} with no switch table entry present", base);
 
             if (!Recompile(fn, base, insn, data, switchTable, localVariables, csrState))
@@ -2660,8 +2766,15 @@ void Recompiler::SaveCurrentOutData(const std::string_view& name)
         if (shouldWrite)
         {
             f = fopen(filePath.c_str(), "wb");
-            fwrite(out.data(), 1, out.size(), f);
-            fclose(f);
+            if (f)
+            {
+                fwrite(out.data(), 1, out.size(), f);
+                fclose(f);
+            }
+            else
+            {
+                fmt::println("ERROR: Unable to write {}", filePath);
+            }
         }
 
         out.clear();
