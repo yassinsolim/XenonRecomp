@@ -47,6 +47,21 @@ TEST(AnalyzeBranchToNextInstruction)
     CHECK(function.size == 16);
 }
 
+TEST(AnalyzeConditionalReturn)
+{
+    // bdzlr, bdnzlr and beqlr
+    for (const uint32_t instruction : { 0x4E400020, 0x4E000020, 0x4D820020 })
+    {
+        const auto function = Analyze({
+            instruction,
+            0x38600001,   // li  r3, 1
+            0x4E800020 }, // blr
+            0, 12);
+
+        CHECK(function.size == 12);
+    }
+}
+
 TEST(AnalyzeConditionalBranchBeforeFunction)
 {
     // The first instruction belongs to another function, which continues after this one.
