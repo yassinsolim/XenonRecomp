@@ -29,7 +29,7 @@ struct be
 {
     T value;
 
-    be() : value(0)
+    be() : value{}
     {
     }
 
@@ -40,25 +40,7 @@ struct be
 
     static T byteswap(T value)
     {
-        if constexpr (std::is_same_v<T, double>)
-        {
-            const uint64_t swapped = ByteSwap(*reinterpret_cast<uint64_t*>(&value));
-            return *reinterpret_cast<const T*>(&swapped);
-        }
-        else if constexpr (std::is_same_v<T, float>)
-        {
-            const uint32_t swapped = ByteSwap(*reinterpret_cast<uint32_t*>(&value));
-            return *reinterpret_cast<const T*>(&swapped);
-        }
-        else if constexpr (std::is_enum_v<T>)
-        {
-            const std::underlying_type_t<T> swapped = ByteSwap(*reinterpret_cast<std::underlying_type_t<T>*>(&value));
-            return *reinterpret_cast<const T*>(&swapped);
-        }
-        else
-        {
-            return ByteSwap(value);
-        }
+        return ByteSwap(value);
     }
 
     void set(const T v)
@@ -71,15 +53,15 @@ struct be
         return byteswap(value);
     }
 
-    be& operator| (T value)
+    be& operator|=(T v)
     {
-        set(get() | value);
+        set(static_cast<T>(get() | v));
         return *this;
     }
 
-    be& operator& (T value)
+    be& operator&=(T v)
     {
-        set(get() & value);
+        set(static_cast<T>(get() & v));
         return *this;
     }
 

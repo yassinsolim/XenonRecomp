@@ -1,0 +1,2 @@
+# Unlike the generated tests in the parent directory, these are a part of the repository.
+!*.cpp
