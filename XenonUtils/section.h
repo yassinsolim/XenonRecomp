@@ -17,16 +17,6 @@ struct Section
     SectionFlags flags{};
     uint8_t* data{};
 
-    bool operator<(size_t address) const
-    {
-        return address < base;
-    }
-
-    bool operator>(size_t address) const
-    {
-        return address >= (base + size);
-    }
-
     bool operator==(size_t address) const
     {
         return address >= base && address < base + size;

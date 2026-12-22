@@ -22,7 +22,7 @@ struct MemoryMappedFile {
 
     MemoryMappedFile();
     MemoryMappedFile(const std::filesystem::path &path);
-    MemoryMappedFile(MemoryMappedFile &&other);
+    MemoryMappedFile(MemoryMappedFile &&other) noexcept;
     ~MemoryMappedFile();
     bool open(const std::filesystem::path &path);
     void close();

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <string>
 #include <vector>
 #include "xdbf.h"
 
@@ -28,16 +29,16 @@ struct XDBFBlock
 class XDBFWrapper
 {
 public:
-    const uint8_t* pBuffer;
-    size_t BufferSize;
+    const uint8_t* pBuffer = nullptr;
+    size_t BufferSize = 0;
 
-    const uint8_t* pContent;
+    const uint8_t* pContent = nullptr;
 
-    const XDBFHeader* pHeader;
-    const XDBFEntry* pEntries;
-    const XDBFFreeSpaceEntry* pFiles;
+    const XDBFHeader* pHeader = nullptr;
+    const XDBFEntry* pEntries = nullptr;
+    const XDBFFreeSpaceEntry* pFiles = nullptr;
 
-    XDBFWrapper() {}
+    XDBFWrapper() = default;
     XDBFWrapper(const uint8_t* pBuffer, size_t bufferSize);
     XDBFBlock GetResource(EXDBFNamespace ns, uint64_t id) const;
     std::string GetString(EXDBFLanguage language, uint16_t id) const;

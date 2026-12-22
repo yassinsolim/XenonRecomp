@@ -104,7 +104,7 @@ bfd_vma bfd_getb16(const bfd_byte* addr)
 {
     unsigned long v;
 
-    v = (unsigned long)addr[0] << 24;
-    v |= (unsigned long)addr[1] << 16;
+    v = (unsigned long)addr[0] << 8;
+    v |= (unsigned long)addr[1];
     return (bfd_vma)v;
 }
