@@ -242,7 +242,7 @@ Certain properties are mutually exclusive. For example, you cannot use both `ret
 XenonRecomp can recompile Xenia's PPC tests and execute them through the XenonTests project in the repository. After building the tests using Xenia's build system, XenonRecomp can process the `src/xenia/cpu/ppc/testing/bin` directory as input, generating C++ files in the specified output directory:
 
 ```
-XenonRecomp [input testing directory path] [input PPC context header file path] [output directory path]
+XenonRecomp [input testing directory path] [output directory path]
 ```
 
 Once the files are generated, refresh XenonTests' CMake cache to make them appear in the project. The tests can then be executed to compare the results of instructions against the expected values.
