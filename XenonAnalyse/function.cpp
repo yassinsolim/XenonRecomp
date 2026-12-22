@@ -42,7 +42,7 @@ Function Function::Analyze(const void* code, size_t size, size_t base)
 {
     Function fn{ base, 0 };
 
-    if (*((uint32_t*)code + 1) == 0x04000048) // shifted ptr tail call
+    if (size >= 8 && *((uint32_t*)code + 1) == 0x04000048) // shifted ptr tail call
     {
         fn.size = 0x8;
         return fn;
@@ -54,7 +54,7 @@ Function Function::Analyze(const void* code, size_t size, size_t base)
 
     const auto* data = (uint32_t*)code;
     const auto* dataStart = data;
-    const auto* dataEnd = (uint32_t*)((uint8_t*)code + size);
+    const auto* dataEnd = dataStart + size / sizeof(*data);
     std::vector<size_t> blockStack{};
     blockStack.reserve(32);
     blockStack.emplace_back();
@@ -62,13 +62,17 @@ Function Function::Analyze(const void* code, size_t size, size_t base)
     #define RESTORE_DATA() if (!blockStack.empty()) data = (dataStart + ((blocks[blockStack.back()].base + blocks[blockStack.back()].size) / sizeof(*data))) - 1; // continue adds one
 
     // TODO: Branch fallthrough
-    for (; data <= dataEnd ; ++data)
+    for (; !blockStack.empty(); ++data)
     {
-        const size_t addr = base + ((data - dataStart) * sizeof(*data));
-        if (blockStack.empty())
+        if (data >= dataEnd)
         {
-            break; // it's hideover
+            // The block runs or branches past the end of the code
+            blockStack.pop_back();
+            RESTORE_DATA();
+            continue;
         }
+
+        const size_t addr = base + ((data - dataStart) * sizeof(*data));
 
         auto& curBlock = blocks[blockStack.back()];
         DEBUG(const auto blockBase = curBlock.base);
@@ -77,9 +81,6 @@ Function Function::Analyze(const void* code, size_t size, size_t base)
         const uint32_t op = PPC_OP(instruction);
         const uint32_t xop = PPC_XOP(instruction);
         const uint32_t isLink = PPC_BL(instruction); // call
-
-        ppc_insn insn;
-        ppc::Disassemble(data, addr, insn);
 
         // Sanity check
         assert(addr == base + curBlock.base  + curBlock.size);
@@ -110,14 +111,15 @@ Function Function::Analyze(const void* code, size_t size, size_t base)
             // left block: false case
             // right block: true case
             const size_t lBase = (addr - base) + 4;
-            const size_t rBase = (addr + PPC_BD(instruction)) - base;
+            const size_t rBase = branchDest - base;
 
             // these will be -1 if it's our first time seeing these blocks
             auto lBlock = fn.SearchBlock(base + lBase);
 
             if (lBlock == -1)
             {
-                blocks.emplace_back(lBase, 0).projectedSize = rBase - lBase;
+                // A branch to the next instruction has no false case to project.
+                blocks.emplace_back(lBase, 0).projectedSize = rBase != lBase ? rBase - lBase : -1;
                 lBlock = blocks.size() - 1;
 
                 // push this first, this gets overriden by the true case as it'd be further away
@@ -125,14 +127,13 @@ Function Function::Analyze(const void* code, size_t size, size_t base)
                 blockStack.emplace_back(lBlock);
             }
 
-            size_t rBlock = fn.SearchBlock(base + rBase);
-            if (rBlock == -1)
+            // Branches before base are just tail calls, no need to chase after those
+            if (branchDest >= base && fn.SearchBlock(branchDest) == -1)
             {
-                blocks.emplace_back(branchDest - base, 0);
-                rBlock = blocks.size() - 1;
+                blocks.emplace_back(rBase, 0);
 
-                DEBUG(blocks[rBlock].parent = blockBase);
-                blockStack.emplace_back(rBlock);
+                DEBUG(blocks.back().parent = blockBase);
+                blockStack.emplace_back(blocks.size() - 1);
             }
 
             RESTORE_DATA();
@@ -186,7 +187,7 @@ Function Function::Analyze(const void* code, size_t size, size_t base)
                     {
                         // right block's just going to return
                         const size_t lBase = (addr - base) + 4;
-                        size_t lBlock = fn.SearchBlock(lBase);
+                        size_t lBlock = fn.SearchBlock(base + lBase);
                         if (lBlock == -1)
                         {
                             blocks.emplace_back(lBase, 0);
@@ -203,10 +204,15 @@ Function Function::Analyze(const void* code, size_t size, size_t base)
                 RESTORE_DATA();
             }
         }
-        else if (insn.opcode == nullptr)
+        else
         {
-            blockStack.pop_back();
-            RESTORE_DATA();
+            ppc_insn insn;
+            ppc::Disassemble(data, addr, insn);
+            if (insn.opcode == nullptr)
+            {
+                blockStack.pop_back();
+                RESTORE_DATA();
+            }
         }
     }
 
