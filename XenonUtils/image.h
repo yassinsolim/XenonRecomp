@@ -27,7 +27,13 @@ struct Image
 
     /**
      * \param address Virtual Address
-     * \return Pointer to image owned data
+     * \return Section containing the address, nullptr if there is none
+     */
+    const Section* FindSection(size_t address) const;
+
+    /**
+     * \param address Virtual Address
+     * \return Pointer to image owned data, nullptr if the address is not inside a section
      */
     const void* Find(size_t address) const;
 
@@ -41,7 +47,7 @@ struct Image
      * \brief Parse given data to an image, reallocates with ownership
      * \param data Pointer to data
      * \param size Size of data
-     * \return Parsed image
+     * \return Parsed image, with no data if the input is malformed
      */
     static Image ParseImage(const uint8_t* data, size_t size);
 };

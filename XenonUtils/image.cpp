@@ -10,10 +10,22 @@ void Image::Map(const std::string_view& name, size_t base, uint32_t size, uint8_
         size, static_cast<SectionFlags>(flags), data });
 }
 
+const Section* Image::FindSection(size_t address) const
+{
+    auto section = sections.upper_bound(address);
+    if (section == sections.begin())
+    {
+        return nullptr;
+    }
+
+    --section;
+    return *section == address ? &*section : nullptr;
+}
+
 const void* Image::Find(size_t address) const
 {
-    const auto section = std::prev(sections.upper_bound(address));
-    return section->data + (address - section->base);
+    const auto* section = FindSection(address);
+    return section != nullptr ? section->data + (address - section->base) : nullptr;
 }
 
 const Section* Image::Find(const std::string_view& name) const
@@ -31,6 +43,11 @@ const Section* Image::Find(const std::string_view& name) const
 
 Image Image::ParseImage(const uint8_t* data, size_t size)
 {
+    if (size < 4)
+    {
+        return {};
+    }
+
     if (data[0] == ELFMAG0 && data[1] == ELFMAG1 && data[2] == ELFMAG2 && data[3] == ELFMAG3)
     {
         return ElfLoadImage(data, size);
@@ -46,7 +63,10 @@ Image Image::ParseImage(const uint8_t* data, size_t size)
 Image ElfLoadImage(const uint8_t* data, size_t size)
 {
     const auto* header = (elf32_hdr*)data;
-    assert(header->e_ident[EI_DATA] == 2);
+    if (size < sizeof(elf32_hdr) || header->e_ident[EI_DATA] != 2)
+    {
+        return {};
+    }
 
     Image image{};
     image.size = size;
@@ -54,13 +74,21 @@ Image ElfLoadImage(const uint8_t* data, size_t size)
     image.entry_point = ByteSwap(header->e_entry);
     memcpy(image.data.get(), data, size);
 
-    auto stringTableIndex = ByteSwap(header->e_shstrndx);
+    const size_t stringTableIndex = ByteSwap(header->e_shstrndx);
 
-    const auto numSections = ByteSwap(header->e_shnum);
-    const auto numpSections = ByteSwap(header->e_phnum);
+    const size_t numSections = ByteSwap(header->e_shnum);
+    const size_t numpSections = ByteSwap(header->e_phnum);
 
-    const auto* sections = (elf32_shdr*)(data + ByteSwap(header->e_shoff));
-    const auto* psections = (elf32_phdr*)(data + ByteSwap(header->e_phoff));
+    const size_t sectionsOffset = ByteSwap(header->e_shoff);
+    const size_t psectionsOffset = ByteSwap(header->e_phoff);
+    if (sectionsOffset + numSections * sizeof(elf32_shdr) > size ||
+        psectionsOffset + numpSections * sizeof(elf32_phdr) > size)
+    {
+        return {};
+    }
+
+    const auto* sections = (elf32_shdr*)(data + sectionsOffset);
+    const auto* psections = (elf32_phdr*)(data + psectionsOffset);
 
     for (size_t i = 0; i < numpSections; i++)
     {
@@ -71,12 +99,12 @@ Image ElfLoadImage(const uint8_t* data, size_t size)
         }
     }
 
-    auto* stringTable = reinterpret_cast<const char*>(data + ByteSwap(sections[stringTableIndex].sh_offset));
+    const size_t stringTableOffset = stringTableIndex < numSections ? ByteSwap(sections[stringTableIndex].sh_offset) : size;
 
     for (size_t i = 0; i < numSections; i++)
     {
         const auto& section = sections[i];
-        if (section.sh_type == 0)
+        if (section.sh_type == ByteSwap((Elf32_Word)SHT_NULL) || section.sh_type == ByteSwap((Elf32_Word)SHT_NOBITS)) // no data in the file
         {
             continue;
         }
@@ -88,11 +116,23 @@ Image ElfLoadImage(const uint8_t* data, size_t size)
             flags |= SectionFlags_Code;
         }
 
-        auto* name = section.sh_name != 0 ? stringTable + ByteSwap(section.sh_name) : nullptr;
-        const auto rva = ByteSwap(section.sh_addr) - image.base;
-        const auto size = ByteSwap(section.sh_size);
+        const size_t nameOffset = stringTableOffset + ByteSwap(section.sh_name);
+        std::string_view name;
+        if (section.sh_name != 0 && nameOffset < size)
+        {
+            const auto* nameData = reinterpret_cast<const char*>(data + nameOffset);
+            name = { nameData, strnlen(nameData, size - nameOffset) };
+        }
 
-        image.Map(name, rva, size, flags, image.data.get() + ByteSwap(section.sh_offset));
+        const auto rva = ByteSwap(section.sh_addr) - image.base;
+        const size_t sectionOffset = ByteSwap(section.sh_offset);
+        const size_t sectionSize = ByteSwap(section.sh_size);
+        if (sectionOffset + sectionSize > size)
+        {
+            return {};
+        }
+
+        image.Map(name, rva, sectionSize, flags, image.data.get() + sectionOffset);
     }
 
     return image;
