@@ -873,9 +873,9 @@ bool Recompiler::Recompile(
         break;
 
     // NOTE: PPC leaves division by zero and overflowing division undefined without trapping, whereas x86 raises an exception.
-    // The results picked for these cases match what ARM64 hardware returns.
+    // Both return zero, as they do in Xenia.
     case PPC_INST_DIVD:
-        println("\t{0}.s64 = {2}.s64 == 0 ? 0 : ({1}.s64 == LLONG_MIN && {2}.s64 == -1) ? LLONG_MIN : {1}.s64 / {2}.s64;", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
+        println("\t{0}.s64 = ({2}.s64 == 0 || ({1}.s64 == LLONG_MIN && {2}.s64 == -1)) ? 0 : {1}.s64 / {2}.s64;", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
         if (strchr(insn.opcode->name, '.'))
             println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
         break;
@@ -887,7 +887,7 @@ bool Recompiler::Recompile(
         break;
 
     case PPC_INST_DIVW:
-        println("\t{0}.s32 = {2}.s32 == 0 ? 0 : ({1}.s32 == INT_MIN && {2}.s32 == -1) ? INT_MIN : {1}.s32 / {2}.s32;", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
+        println("\t{0}.s32 = ({2}.s32 == 0 || ({1}.s32 == INT_MIN && {2}.s32 == -1)) ? 0 : {1}.s32 / {2}.s32;", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
         if (strchr(insn.opcode->name, '.'))
             println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
         break;

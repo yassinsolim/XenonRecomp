@@ -99,10 +99,10 @@ TEST(DivideOverflow)
     const uint64_t longMin = 1ull << 63;
 
     CHECK(Run(divw, 0, 5, 0).r3.u32 == 0);
-    CHECK(Run(divw, 0, intMin, uint32_t(-1)).r3.u32 == intMin);
+    CHECK(Run(divw, 0, intMin, uint32_t(-1)).r3.u32 == 0);
     CHECK(Run(divwu, 0, 5, 0).r3.u32 == 0);
     CHECK(Run(divd, 0, 5, 0).r3.u64 == 0);
-    CHECK(Run(divd, 0, longMin, uint64_t(-1)).r3.u64 == longMin);
+    CHECK(Run(divd, 0, longMin, uint64_t(-1)).r3.u64 == 0);
     CHECK(Run(divdu, 0, 5, 0).r3.u64 == 0);
 
     CHECK(Run(divw, 0, uint32_t(-7), 2).r3.s32 == -3);
