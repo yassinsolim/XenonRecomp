@@ -1,8 +1,10 @@
 #include "memory_mapped_file.h"
 
+#include <cstdio>
+
 #if !defined(_WIN32)
+#   include <cerrno>
 #   include <cstring>
-#   include <cstdio>
 #   include <fcntl.h>
 #   include <unistd.h>
 #endif
@@ -22,7 +24,7 @@ MemoryMappedFile::~MemoryMappedFile()
     close();
 }
 
-MemoryMappedFile::MemoryMappedFile(MemoryMappedFile &&other)
+MemoryMappedFile::MemoryMappedFile(MemoryMappedFile &&other) noexcept
 {
 #if defined(_WIN32)
     fileHandle = other.fileHandle;
@@ -47,6 +49,8 @@ MemoryMappedFile::MemoryMappedFile(MemoryMappedFile &&other)
 
 bool MemoryMappedFile::open(const std::filesystem::path &path)
 {
+    close();
+
 #if defined(_WIN32)
     fileHandle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (fileHandle == INVALID_HANDLE_VALUE)
@@ -59,8 +63,7 @@ bool MemoryMappedFile::open(const std::filesystem::path &path)
     if (!GetFileSizeEx(fileHandle, &fileSize))
     {
         fprintf(stderr, "GetFileSizeEx failed with error %lu.\n", GetLastError());
-        CloseHandle(fileHandle);
-        fileHandle = nullptr;
+        close();
         return false;
     }
 
@@ -68,8 +71,7 @@ bool MemoryMappedFile::open(const std::filesystem::path &path)
     if (fileMappingHandle == nullptr)
     {
         fprintf(stderr, "CreateFileMappingW failed with error %lu.\n", GetLastError());
-        CloseHandle(fileHandle);
-        fileHandle = nullptr;
+        close();
         return false;
     }
 
@@ -77,10 +79,7 @@ bool MemoryMappedFile::open(const std::filesystem::path &path)
     if (fileView == nullptr)
     {
         fprintf(stderr, "MapViewOfFile failed with error %lu.\n", GetLastError());
-        CloseHandle(fileMappingHandle);
-        CloseHandle(fileHandle);
-        fileMappingHandle = nullptr;
-        fileHandle = nullptr;
+        close();
         return false;
     }
 
@@ -97,8 +96,8 @@ bool MemoryMappedFile::open(const std::filesystem::path &path)
     if (fileSize == (off_t)(-1))
     {
         fprintf(stderr, "lseek failed with error %s.\n", strerror(errno));
-        ::close(fileHandle);
-        fileHandle = -1;
+        fileSize = 0;
+        close();
         return false;
     }
 
@@ -106,8 +105,7 @@ bool MemoryMappedFile::open(const std::filesystem::path &path)
     if (fileView == MAP_FAILED)
     {
         fprintf(stderr, "mmap failed with error %s.\n", strerror(errno));
-        ::close(fileHandle);
-        fileHandle = -1;
+        close();
         return false;
     }
 
@@ -121,27 +119,36 @@ void MemoryMappedFile::close()
     if (fileView != nullptr)
     {
         UnmapViewOfFile(fileView);
+        fileView = nullptr;
     }
 
     if (fileMappingHandle != nullptr)
     {
         CloseHandle(fileMappingHandle);
+        fileMappingHandle = nullptr;
     }
 
     if (fileHandle != nullptr)
     {
         CloseHandle(fileHandle);
+        fileHandle = nullptr;
     }
+
+    fileSize.QuadPart = 0;
 #else
     if (fileView != MAP_FAILED)
     {
         munmap(fileView, fileSize);
+        fileView = MAP_FAILED;
     }
 
     if (fileHandle != -1)
     {
         ::close(fileHandle);
+        fileHandle = -1;
     }
+
+    fileSize = 0;
 #endif
 }
 
@@ -156,7 +163,7 @@ bool MemoryMappedFile::isOpen() const
 
 uint8_t *MemoryMappedFile::data() const
 {
-    return reinterpret_cast<uint8_t *>(fileView);
+    return isOpen() ? static_cast<uint8_t *>(fileView) : nullptr;
 }
 
 size_t MemoryMappedFile::size() const
