@@ -18,6 +18,11 @@
 
 extern int lzxDecompress(const void* lzxData, size_t lzxLength, void* dst, size_t dstLength, uint32_t windowSize, void* windowData, size_t windowDataLength);
 
+struct Xex2FileNormalCompressionInfo;
+
+// Returns false if the data is malformed. The output is allowed to overlap the source.
+extern bool xexDecompressNormal(const Xex2FileNormalCompressionInfo& compressionInfo, const uint8_t* src, size_t srcSize, uint8_t* dst, size_t dstSize);
+
 struct XexPatcher
 {
     enum class Result {

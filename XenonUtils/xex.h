@@ -263,5 +263,35 @@ inline const void* getOptHeaderPtr(const uint8_t* moduleBytes, uint32_t headerKe
     return nullptr;
 }
 
+// More than any console or development kit has, larger sizes can only come from a malformed file.
+constexpr size_t XexMaxImageSize = 0x40000000;
+
+// Whether the header, the optional header table and the security info are inside the module.
+inline bool isXexHeaderInBounds(const uint8_t* moduleBytes, size_t moduleSize)
+{
+    if (moduleSize < sizeof(Xex2Header))
+    {
+        return false;
+    }
+
+    const Xex2Header* xex2Header = (const Xex2Header*)(moduleBytes);
+    return xex2Header->headerSize <= moduleSize &&
+        sizeof(Xex2Header) + size_t(xex2Header->headerCount) * sizeof(Xex2OptHeader) <= moduleSize &&
+        size_t(xex2Header->securityOffset) + sizeof(Xex2SecurityInfo) <= moduleSize;
+}
+
+// Returns nullptr if the header is missing or not entirely inside the module. Requires isXexHeaderInBounds.
+template<typename T>
+inline const T* getOptHeader(const uint8_t* moduleBytes, size_t moduleSize, uint32_t headerKey)
+{
+    const uint8_t* optHeader = (const uint8_t*)(getOptHeaderPtr(moduleBytes, headerKey));
+    if (optHeader == nullptr || size_t(optHeader - moduleBytes) + sizeof(T) > moduleSize)
+    {
+        return nullptr;
+    }
+
+    return (const T*)(optHeader);
+}
+
 struct Image;
 Image Xex2LoadImage(const uint8_t* data, size_t dataSize);
